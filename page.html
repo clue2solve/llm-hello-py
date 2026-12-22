@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Speech test | Daari LLM Gateway</title>
+<style>
+:root { color-scheme: light dark; --bg:#f6f7f9; --card:#fff; --ink:#1b2430; --soft:#5b6675; --line:#d9dee5; --blue:#1f5fbf; --ok:#1b7a48; --warn:#9a5b00; --bad:#b3261e; }
+@media (prefers-color-scheme: dark) { :root { --bg:#12161c; --card:#1b2129; --ink:#e8ecf1; --soft:#9daab9; --line:#323b47; --blue:#7fb0ff; --ok:#6fd39b; --warn:#f0b458; --bad:#ff9d94; } }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.5 system-ui, sans-serif; }
+main { max-width:720px; margin:0 auto; padding:24px 16px 64px; }
+h1 { font-size:1.5rem; margin:0 0 4px; } h2 { font-size:1.1rem; margin:0 0 12px; }
+p { margin:0 0 12px; } .soft { color:var(--soft); font-size:.9rem; }
+section { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; margin-top:16px; }
+dl { display:grid; grid-template-columns:max-content 1fr; gap:4px 16px; margin:0; } dt { color:var(--soft); } dd { margin:0; overflow-wrap:anywhere; }
+label { display:block; font-size:.9rem; color:var(--soft); margin:0 0 4px; }
+textarea, select, input[type=password], input[type=file] { width:100%; font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:8px 10px; }
+textarea { min-height:88px; resize:vertical; }
+.row { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin:12px 0; } @media (max-width:520px) { .row { grid-template-columns:1fr; } }
+button { font:inherit; font-weight:600; min-height:44px; padding:8px 16px; border-radius:8px; border:1px solid var(--blue); background:transparent; color:var(--blue); cursor:pointer; }
+button:disabled { opacity:.45; cursor:not-allowed; } :focus-visible { outline:3px solid var(--blue); outline-offset:2px; }
+.out { margin-top:12px; min-height:1.5em; overflow-wrap:anywhere; } .ok { color:var(--ok); } .warn { color:var(--warn); } .bad { color:var(--bad); }
+audio { width:100%; margin-top:12px; } [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<main>
+<h1>Speech test</h1>
+<p class="soft">Checks chat, text to speech and speech to text through the Daari LLM Gateway this app is bound to.</p>
+
+<section aria-labelledby="h-conn">
+  <h2 id="h-conn">Connection</h2>
+  <p id="conn" role="status">Checking&hellip;</p>
+  <dl id="facts" hidden></dl>
+</section>
+
+<section aria-labelledby="h-chat">
+  <h2 id="h-chat">Chat</h2>
+  <button id="chat" type="button" disabled>Send a short chat call</button>
+  <div id="chat-out" class="out" role="status"></div>
+</section>
+
+<section aria-labelledby="h-speech">
+  <h2 id="h-speech">Speech</h2>
+  <p id="speech-state" role="status">Checking&hellip;</p>
+  <div id="code-box" hidden>
+    <label for="code">Access code for this app</label>
+    <input id="code" type="password" autocomplete="off">
+  </div>
+</section>
+
+<section aria-labelledby="h-tts">
+  <h2 id="h-tts">Text to speech</h2>
+  <label for="text">Text to say</label>
+  <textarea id="text" maxlength="1000">Hello from Clue to App. The speech gateway is working.</textarea>
+  <div class="row">
+    <div><label for="tts-model">Model</label><select id="tts-model" disabled><option value="tts-auto">tts-auto</option></select></div>
+    <div><label for="voice">Voice</label><select id="voice" disabled><option value="narrator-en-f">narrator-en-f</option></select></div>
+  </div>
+  <button id="speak" type="button" disabled>Say it</button>
+  <audio id="player" controls hidden></audio>
+  <div id="tts-out" class="out" role="status"></div>
+</section>
+
+<section aria-labelledby="h-stt">
+  <h2 id="h-stt">Speech to text</h2>
+  <label for="stt-model">Model</label>
+  <select id="stt-model" disabled><option value="stt-auto">stt-auto</option></select>
+  <div class="row">
+    <div><label for="record">Record up to one minute</label><button id="record" type="button" disabled>Start recording</button></div>
+    <div><label for="file">Or choose an audio file</label><input id="file" type="file" accept="audio/*" disabled></div>
+  </div>
+  <div id="stt-out" class="out" role="status"></div>
+</section>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const say = (el, text, kind) => { el.textContent = text; el.className = (el.classList.contains("out") ? "out " : "") + (kind || ""); };
+let voices = { data: [], portable: [] };
+
+function options(select, items, chosen) {
+  select.replaceChildren(...items.map(([value, label]) => {
+    const o = document.createElement("option"); o.value = value; o.textContent = label; o.selected = value === chosen; return o;
+  }));
+}
+function modelLabel(m) {
+  const cost = m.price ? ` ($${m.price.usd} per ${m.price.unit.replace("_", " ")})` : "";
+  return m.alias ? `${m.id}${m.default ? " (default)" : ""}` : m.id + cost;
+}
+function fillVoices() {
+  const model = $("tts-model").value, pinned = model.includes(":") ? model.split(":")[0] : null;
+  const list = voices.portable.filter((v) => !pinned || v.providers[pinned]).map((v) => [v.id, v.id])
+    .concat(voices.data.filter((v) => !pinned || v.provider === pinned)
+      .map((v) => [v.id, `${v.voice_id} (${[v.provider, v.gender, v.description].filter(Boolean).join(", ")})`]));
+  options($("voice"), list.length ? list : [["narrator-en-f", "narrator-en-f"]], "narrator-en-f");
+}
+function facts(rows) {
+  $("facts").replaceChildren(...rows.flatMap(([k, v]) => {
+    const dt = document.createElement("dt"), dd = document.createElement("dd"); dt.textContent = k; dd.textContent = v; return [dt, dd];
+  }));
+  $("facts").hidden = false;
+}
+async function load() {
+  let s;
+  try { s = await (await fetch("api/status")).json(); }
+  catch { say($("conn"), "This app didn't answer. Reload the page.", "bad"); return; }
+  if (!s.bound) { say($("conn"), s.message, "warn"); say($("speech-state"), "Waiting for the binding.", "warn"); return; }
+  say($("conn"), s.connected ? "Connected to the gateway." : s.message, s.connected ? "ok" : "bad");
+  const rows = [["Binding", s.binding], ["Gateway", s.gateway]];
+  if (s.token_expires_at) rows.push(["Token valid until", new Date(s.token_expires_at * 1000).toLocaleString()]);
+  if (s.chat_models.length) rows.push(["Chat models", s.chat_models.join(", ")]);
+  facts(rows);
+  $("chat").disabled = !s.connected;
+  const sp = s.speech, ready = sp.state === "ready";
+  $("code-box").hidden = !ready || !s.access_code_set;
+  if (!ready) { say($("speech-state"), sp.message, "warn"); return; }
+  if (!s.access_code_set) {
+    say($("speech-state"), "Speech is ready on the gateway. This app still needs an access code before it makes paid calls.", "warn"); return;
+  }
+  say($("speech-state"), "Speech is ready.", "ok");
+  voices = { data: sp.voices, portable: sp.portable_voices };
+  const pick = (l) => (l.find((m) => m.default) || l[0] || {}).id;
+  options($("tts-model"), sp.tts.map((m) => [m.id, modelLabel(m)]), pick(sp.tts));
+  options($("stt-model"), sp.stt.map((m) => [m.id, modelLabel(m)]), pick(sp.stt));
+  fillVoices();
+  for (const id of ["tts-model", "voice", "speak"]) $(id).disabled = !sp.tts.length;
+  for (const id of ["stt-model", "record", "file"]) $(id).disabled = !sp.stt.length;
+  if (!navigator.mediaDevices || !window.MediaRecorder) $("record").disabled = true;
+}
+async function call(path, init) {
+  const r = await fetch(path, { ...init, headers: { ...(init.headers || {}), "X-Access-Code": $("code").value } });
+  if (r.ok) return r;
+  let b = {}; try { b = await r.json(); } catch {}
+  throw new Error(b.message || "That didn't work. Try again.");
+}
+const used = (get) => `${get("provider")}, ${get("model")}. Estimated cost $${get("cost-usd")}.`;
+
+$("chat").onclick = async () => {
+  $("chat").disabled = true; say($("chat-out"), "Asking…");
+  try {
+    const r = await fetch("llm-check"), b = await r.json();
+    say($("chat-out"), b.ok ? `It answered "${b.reply}" (${[b.provider, b.model].filter(Boolean).join(", ")}).` : b.message || "The model sent an empty answer.", b.ok ? "ok" : "bad");
+  } catch { say($("chat-out"), "This app didn't answer. Try again.", "bad"); }
+  $("chat").disabled = false;
+};
+$("tts-model").onchange = fillVoices;
+$("speak").onclick = async () => {
+  if (!$("text").value.trim()) { say($("tts-out"), "Type something to say first.", "warn"); return; }
+  $("speak").disabled = true; say($("tts-out"), "Making the audio…");
+  try {
+    const r = await call("api/speak", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: $("text").value, model: $("tts-model").value, voice: $("voice").value }) });
+    const p = $("player"); if (p.src) URL.revokeObjectURL(p.src);
+    p.src = URL.createObjectURL(await r.blob()); p.hidden = false; p.play().catch(() => {});
+    say($("tts-out"), used((k) => r.headers.get("x-c2a-" + k)), "ok");
+  } catch (e) { say($("tts-out"), e.message, "bad"); }
+  $("speak").disabled = false;
+};
+/* Browsers record WebM or MP4. Turning it into 16 kHz mono WAV here gives every
+   provider a format it takes, and an exact length to bill. */
+async function toWav(blob) {
+  const ctx = new AudioContext(); let decoded;
+  try { decoded = await ctx.decodeAudioData(await blob.arrayBuffer()); } finally { ctx.close(); }
+  const rate = 16000, off = new OfflineAudioContext(1, Math.max(1, Math.ceil(decoded.duration * rate)), rate);
+  const src = off.createBufferSource(); src.buffer = decoded; src.connect(off.destination); src.start();
+  const pcm = (await off.startRendering()).getChannelData(0), v = new DataView(new ArrayBuffer(44 + pcm.length * 2));
+  const str = (at, s) => [...s].forEach((c, i) => v.setUint8(at + i, c.charCodeAt(0)));
+  str(0, "RIFF"); v.setUint32(4, 36 + pcm.length * 2, true); str(8, "WAVEfmt "); v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, "data"); v.setUint32(40, pcm.length * 2, true);
+  pcm.forEach((x, i) => v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, x)) * 32767, true));
+  return new Blob([v], { type: "audio/wav" });
+}
+async function transcribe(blob) {
+  say($("stt-out"), "Transcribing…");
+  try {
+    let wav; try { wav = await toWav(blob); } catch { throw new Error("This browser can't read that audio file. Try a WAV or MP3."); }
+    const form = new FormData(); form.append("file", wav, "clip.wav"); form.append("model", $("stt-model").value);
+    const b = await (await call("api/transcribe", { method: "POST", body: form })).json();
+    say($("stt-out"), `"${b.text}" ${used((k) => b[k])}`, "ok");
+  } catch (e) { say($("stt-out"), e.message, "bad"); }
+}
+let recorder = null, stopTimer = 0;
+$("record").onclick = async () => {
+  if (recorder) { recorder.stop(); return; }
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+  catch { say($("stt-out"), "The browser didn't allow the microphone. Allow it, or choose a file.", "warn"); return; }
+  const chunks = []; recorder = new MediaRecorder(stream);
+  recorder.ondataavailable = (e) => chunks.push(e.data);
+  recorder.onstop = () => {
+    clearTimeout(stopTimer); stream.getTracks().forEach((t) => t.stop());
+    const type = recorder.mimeType; recorder = null; $("record").textContent = "Start recording";
+    transcribe(new Blob(chunks, { type }));
+  };
+  recorder.start(); stopTimer = setTimeout(() => recorder && recorder.stop(), 60000);
+  $("record").textContent = "Stop and transcribe"; say($("stt-out"), "Recording…");
+};
+$("file").onchange = () => { const f = $("file").files[0]; if (f) transcribe(f); };
+load();
+</script>
+</body>
+</html>
