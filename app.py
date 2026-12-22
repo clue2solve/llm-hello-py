@@ -1,7 +1,8 @@
 """speech-hello-py: a small test app for speech through the Daari LLM Gateway.
 
-Type text and hear it, record or upload audio and read the transcript, and see
-in plain words why the gateway refuses when it does.
+Record your voice and read the transcript, type text and hear it, and see in
+plain words why the gateway refuses when it does. The page is a small React app:
+its source is in web/, and static/ holds the built files this server sends.
 
 Where the gateway address and token come from
     Only from the service binding. `c2a llm bind <app> <binding>` writes one JSON
@@ -19,7 +20,7 @@ The app starts without a binding. The platform only binds an app that is up
 
 Endpoints
     GET  /healthz         liveness, never calls the gateway; the only open one
-    GET  /                the page
+    GET  /                the page, with /app.js and /app.css
     GET  /api/status      what is bound, which models and voices are offered
     GET  /llm-check       one short chat call (cached for 30 seconds)
     POST /speech-check    speak a phrase, transcribe it back, compare
@@ -51,7 +52,7 @@ from urllib.parse import urlsplit
 import httpx
 import openai
 from fastapi import FastAPI, File, Form, Request, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
 MAX_TEXT_CHARS = 1000
@@ -62,7 +63,7 @@ CHECK_PHRASE = "Hello from Clue to App. The speech gateway is working."
 AUDIO_FORMAT = "wav"
 C2A_HEADERS = ("x-c2a-request-id", "x-c2a-provider", "x-c2a-model", "x-c2a-units", "x-c2a-cost-usd")
 
-PAGE = (Path(__file__).parent / "page.html").read_text(encoding="utf-8")
+STATIC = Path(__file__).parent / "static"
 
 app = FastAPI(title="speech-hello-py", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -491,13 +492,25 @@ def speech_check() -> dict[str, Any]:
     }
 
 
-@app.get("/", response_class=HTMLResponse)
-def page() -> HTMLResponse:
-    return HTMLResponse(
-        PAGE,
-        headers={
-            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
-            "connect-src 'self'; media-src blob:; form-action 'none'; base-uri 'none'; frame-ancestors 'none'",
-            "Cache-Control": "no-store",
-        },
-    )
+PAGE_HEADERS = {
+    "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+    "media-src blob:; img-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'none'",
+    "Permissions-Policy": "microphone=(self), camera=(), geolocation=()",
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-cache",  # kept, but checked with the server each time
+}
+
+
+@app.get("/")
+def page() -> FileResponse:
+    return FileResponse(STATIC / "index.html", headers=PAGE_HEADERS)
+
+
+@app.get("/app.js")
+def script() -> FileResponse:
+    return FileResponse(STATIC / "app.js", media_type="text/javascript", headers=PAGE_HEADERS)
+
+
+@app.get("/app.css")
+def style() -> FileResponse:
+    return FileResponse(STATIC / "app.css", media_type="text/css", headers=PAGE_HEADERS)

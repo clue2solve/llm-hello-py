@@ -4,8 +4,8 @@ A small test app for speech through the Daari LLM Gateway. Open it in a browser 
 
 - see whether the app is connected to its gateway, and which models and voices it offers;
 - send one short chat call;
+- record up to two minutes (or choose a file), play it back, and turn it into text;
 - type text and hear it;
-- record or upload audio and read the transcript;
 - read, in plain words, why the gateway refused when it does.
 
 ## How it gets the gateway address and token
@@ -47,6 +47,22 @@ curl -u me "$(c2a app show speech-hello -f url)/llm-check"
 
 `c2a daari secrets create` takes values only on the command line, where the shell's history and other programs
 can see them. To keep the password off it, create the Secret in the console or through the CLI's Python SDK.
+
+## The page
+
+A small React app. Its source is in `web/`, and the built files in `static/` are committed, so the platform
+builds only Python: a `package.json` at the root would make it build a Node app instead. After a change:
+
+```bash
+cd web && npm ci && npm run build
+```
+
+The page talks only to this server. The gateway token stays on the server, and the browser itself handles the
+password.
+
+Recording works in the browser even while speech is off. Chrome records WebM and Safari records MP4; the page
+turns either into 16 kHz mono WAV before it is played back or sent, because the gateway passes audio on as it gets
+it and not every speech provider takes the other two. The microphone needs https (or localhost).
 
 ## Speech
 
