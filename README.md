@@ -14,8 +14,24 @@ Only from the service binding. `c2a llm bind` puts one JSON document in the app'
 `C2A_SYSTEM_ENV`, and the app reads `OPENAI_BASE_URL` and `OPENAI_API_KEY` from the bound instance in it.
 There is nothing to set by hand, and hand-set values are ignored.
 
-The app starts without a binding and says so on its page. That matters: the platform only binds an app
-that is up, so an app that exits when it is unbound can't be bound.
+The app starts without a binding. That matters: the platform only binds an app that is up, so an app that
+exits when it is unbound can't be bound.
+
+## Password
+
+Every route but `/healthz` needs one password, speech included. It is a Daari Secret with one key,
+`ACCESS_CODE` (at least 12 characters), bound to the app. While none is bound, the app is up but closed, and
+says so. It never opens without one.
+
+- **Browser:** it asks once, then remembers until you close it. Any user name works.
+- **curl:** `curl -u me "$URL/llm-check"` asks for the password without showing it. Don't write the password
+  after `me:` on the command line, where the shell's history keeps it.
+
+A wrong password takes a second to answer. After 10 wrong ones from one address within 10 minutes, that address
+waits out the 10 minutes; nobody else does. Behind a load balancer that hides callers' addresses only the
+one-second delay applies, so pick a long password.
+
+After you change the password, bind the Secret again: the app reads it from the binding.
 
 ## Run it
 
@@ -25,8 +41,12 @@ c2a llm create speech-hello                      # prints the binding's name
 c2a app create speech-hello -g <this repo> -b <branch>
 c2a app show speech-hello                        # wait for Status: Ready
 c2a llm bind speech-hello <binding name>
-curl "$(c2a app show speech-hello -f url)/llm-check"
+c2a daari secrets bind speech-hello <the password Secret's k8sName>
+curl -u me "$(c2a app show speech-hello -f url)/llm-check"
 ```
+
+`c2a daari secrets create` takes values only on the command line, where the shell's history and other programs
+can see them. To keep the password off it, create the Secret in the console or through the CLI's Python SDK.
 
 ## Speech
 
@@ -34,8 +54,5 @@ Speech is off for a new gateway instance. A project admin turns it on, picks the
 the monthly cap. The app then offers whatever the gateway offers, with no code change: when a second
 provider is added, its models and voices show up in the pickers.
 
-Speech calls cost money, so the app makes them only with an access code. Create a Daari Secret with one
-key, `ACCESS_CODE`, and bind it with `c2a daari secrets bind speech-hello <k8sName>`.
-
-`POST /speech-check` with the header `X-Access-Code` speaks a phrase, transcribes it back and returns
-`{"ok", "roundtrip_match", "tts": {...}, "stt": {...}}`.
+`curl -u me -X POST "$URL/speech-check"` speaks a phrase, transcribes it back and returns
+`{"ok", "roundtrip_match", "tts": {...}, "stt": {...}}`. It is a paid call.

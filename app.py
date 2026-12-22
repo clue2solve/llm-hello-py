@@ -14,26 +14,31 @@ Where the gateway address and token come from
     There is no other setting for either value, and neither the token nor the
     text, audio or transcripts are ever logged.
 
-The app starts without a binding and says so on its page. The platform only binds
-an app that is up (Ready), so an app that exits when it is unbound can't be bound.
+The app starts without a binding. The platform only binds an app that is up
+(Ready), so an app that exits when it is unbound can't be bound.
 
 Endpoints
+    GET  /healthz         liveness, never calls the gateway; the only open one
     GET  /                the page
-    GET  /healthz         liveness, never calls the gateway
     GET  /api/status      what is bound, which models and voices are offered
     GET  /llm-check       one short chat call (cached for 30 seconds)
-    POST /speech-check    speak a phrase, transcribe it back, compare   (access code)
-    POST /api/speak       text to WAV audio                              (access code)
-    POST /api/transcribe  audio file to text                             (access code)
+    POST /speech-check    speak a phrase, transcribe it back, compare
+    POST /api/speak       text to WAV audio
+    POST /api/transcribe  audio file to text
 
-Speech calls cost money, so they need an access code. It is a normal Daari
-Secret with one key, ACCESS_CODE, bound to the app the same way.
+Everything but /healthz needs the password, because every other route costs money
+or says something about the binding. The password is a normal Daari Secret with
+one key, ACCESS_CODE, bound to the app the same way. While none is bound the app
+stays up and closed: it never opens without one.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import difflib
+import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -45,8 +50,8 @@ from urllib.parse import urlsplit
 
 import httpx
 import openai
-from fastapi import FastAPI, File, Form, Header, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi import FastAPI, File, Form, Request, UploadFile
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
 MAX_TEXT_CHARS = 1000
@@ -118,12 +123,123 @@ def bound_gateway() -> Gateway | None:
     return None
 
 
-def access_code() -> str | None:
+# ---------------------------------------------------------------- the password
+
+MIN_PASSWORD_CHARS = 12
+WRONG_ANSWER_DELAY_S = 1.0
+WRONG_ANSWERS_ALLOWED = 10  # from one address, in one window
+WRONG_ANSWER_WINDOW_S = 600.0
+
+NO_PASSWORD = (
+    "This app is closed: it has no password yet. Create a Daari Secret with the key ACCESS_CODE "
+    "and bind it to this app."
+)
+SHORT_PASSWORD = (
+    f"This app is closed: its password is shorter than {MIN_PASSWORD_CHARS} characters. "
+    "Set a longer one and bind it again."
+)
+ASK_PASSWORD = "This page needs its password. Any user name works."
+
+_wrong: dict[str, tuple[int, float]] = {}  # address -> (wrong answers, when the window ends)
+
+
+def page_password() -> str | None:
     for values in _bindings().values():
         code = values.get("ACCESS_CODE")
         if isinstance(code, str) and code.strip():
             return code.strip()
     return None
+
+
+def _given_password(header: str | None) -> bytes | None:
+    """The password in a Basic sign-in, or None when there isn't one."""
+    scheme, _, value = (header or "").partition(" ")
+    if scheme.lower() != "basic":
+        return None
+    try:
+        _user, colon, password = base64.b64decode(value.strip(), validate=True).partition(b":")
+    except ValueError:
+        return None
+    return password if colon else None
+
+
+def _same(a: bytes, b: bytes) -> bool:
+    # Hashed first, so the comparison takes the same time whatever the lengths.
+    return hmac.compare_digest(hashlib.sha256(a).digest(), hashlib.sha256(b).digest())
+
+
+def _caller(request: Request) -> str | None:
+    """The caller's public address, or None when the proxies in front don't show one.
+
+    Each proxy adds the address it saw at the end of X-Forwarded-For, so the last
+    public one is the nearest to the truth; earlier ones can be made up.
+    """
+    for part in reversed(",".join(request.headers.getlist("x-forwarded-for")).split(",")):
+        try:
+            ip = ipaddress.ip_address(part.strip())
+        except ValueError:
+            continue
+        if ip.is_global:
+            # One IPv6 customer holds a whole /64, so count it as one address.
+            return str(ipaddress.ip_network(f"{ip}/64", strict=False)) if ip.version == 6 else str(ip)
+    return None
+
+
+def _count_wrong(caller: str) -> None:
+    now = time.monotonic()
+    if len(_wrong) >= 10_000:
+        for key in [k for k, (_, ends) in _wrong.items() if ends <= now] or list(_wrong)[:5_000]:
+            del _wrong[key]
+    count, ends = _wrong.get(caller, (0, 0.0))
+    _wrong[caller] = (count + 1, ends) if ends > now else (1, now + WRONG_ANSWER_WINDOW_S)
+
+
+def _closed(status: int, code: str, message: str, path: str, headers: dict[str, str] | None = None) -> Response:
+    headers = {"Cache-Control": "no-store", **(headers or {})}
+    if path == "/":
+        return PlainTextResponse(message, status_code=status, headers=headers)
+    return JSONResponse({"ok": False, "code": code, "message": message}, status_code=status, headers=headers)
+
+
+@app.middleware("http")
+async def password_gate(request: Request, call_next: Any) -> Response:
+    """Every route but /healthz, unknown paths included, sits behind this."""
+    # The path the router matches on, not one rebuilt from the caller's Host header.
+    path = request.scope["path"]
+    if path == "/healthz":
+        return await call_next(request)
+    password = page_password()
+    if password is None:
+        return _closed(503, "no_password", NO_PASSWORD, path)
+    if len(password) < MIN_PASSWORD_CHARS:
+        return _closed(503, "short_password", SHORT_PASSWORD, path)
+    # A browser adds the password to any request it makes here, so another site's
+    # page must not be able to make one. Following a link to the page itself is fine.
+    if path != "/" and request.headers.get("sec-fetch-site", "none") not in ("same-origin", "none"):
+        return _closed(403, "other_site", "Open this app's own page to use it.", path)
+    # Wrong answers are slowed for everyone, and refused for a while only from the
+    # address that keeps sending them, so a stranger can't shut anyone else out.
+    caller = _caller(request)
+    count, ends = _wrong.get(caller, (0, 0.0)) if caller else (0, 0.0)
+    left = int(ends - time.monotonic()) + 1
+    if count >= WRONG_ANSWERS_ALLOWED and left > 0:
+        return _closed(
+            429, "too_many_tries", "Too many wrong passwords from your address. Try again in a few minutes.",
+            path, {"Retry-After": str(left)},
+        )
+    given = _given_password(request.headers.get("authorization"))
+    if given is not None and _same(given, password.encode()):
+        if caller:
+            _wrong.pop(caller, None)
+        return await call_next(request)
+    if given is not None:
+        if caller:
+            _count_wrong(caller)
+        await asyncio.sleep(WRONG_ANSWER_DELAY_S)
+    return _closed(
+        401, "password_needed", ASK_PASSWORD, path,
+        {"WWW-Authenticate": 'Basic realm="speech-hello", charset="UTF-8"'},
+    )
 
 
 # ------------------------------------------------------ refusals in plain words
@@ -209,19 +325,6 @@ def _need_gateway() -> Gateway:
     return gateway
 
 
-def _need_code(given: str | None) -> None:
-    code = access_code()
-    if code is None:
-        raise Refused(
-            503,
-            "no_access_code",
-            "Speech calls cost money, so this app needs an access code first. Create a Daari Secret "
-            "with the key ACCESS_CODE and bind it to this app.",
-        )
-    if not hmac.compare_digest((given or "").strip().encode(), code.encode()):
-        raise Refused(403, "wrong_access_code", "Enter this app's access code to use speech.")
-
-
 def _facts(headers: Any) -> dict[str, str]:
     return {name.removeprefix("x-c2a-"): headers[name] for name in C2A_HEADERS if name in headers}
 
@@ -292,7 +395,6 @@ def status() -> dict[str, Any]:
         "binding": gateway.name,
         "gateway": gateway.host,
         "token_expires_at": gateway.token_expires_at(),
-        "access_code_set": access_code() is not None,
         "connected": False,
         "chat_models": [],
         "speech": {"state": "off", "message": "", "tts": [], "stt": [], "voices": [], "portable_voices": []},
@@ -343,9 +445,8 @@ class SpeakRequest(BaseModel):
 
 
 @app.post("/api/speak")
-def speak(body: SpeakRequest, x_access_code: str | None = Header(default=None)) -> Response:
+def speak(body: SpeakRequest) -> Response:
     gateway = _need_gateway()
-    _need_code(x_access_code)
     audio, facts = _speak(gateway, body.text, body.model, body.voice)
     headers = {f"x-c2a-{k}": v for k, v in facts.items()}
     return Response(audio, media_type="audio/wav", headers=headers)
@@ -355,10 +456,8 @@ def speak(body: SpeakRequest, x_access_code: str | None = Header(default=None)) 
 def transcribe(
     file: UploadFile = File(...),
     model: str = Form(default="stt-auto", max_length=200),
-    x_access_code: str | None = Header(default=None),
 ) -> dict[str, Any]:
     gateway = _need_gateway()
-    _need_code(x_access_code)
     audio = file.file.read(MAX_AUDIO_BYTES + 1)
     if len(audio) > MAX_AUDIO_BYTES:
         raise Refused(413, "too_large_here", "Use a clip under 10 MB.")
@@ -375,10 +474,9 @@ def _words(text: str) -> list[str]:
 
 
 @app.post("/speech-check")
-def speech_check(x_access_code: str | None = Header(default=None)) -> dict[str, Any]:
+def speech_check() -> dict[str, Any]:
     """Speak a phrase, transcribe the result, and compare the two."""
     gateway = _need_gateway()
-    _need_code(x_access_code)
     audio, spoke = _speak(gateway, CHECK_PHRASE, "tts-auto", "narrator-en-f")
     heard, listened = _transcribe(gateway, audio, "check.wav", "audio/wav", "stt-auto")
     match = difflib.SequenceMatcher(None, _words(CHECK_PHRASE), _words(heard)).ratio()
