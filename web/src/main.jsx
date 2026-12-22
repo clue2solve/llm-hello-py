@@ -128,7 +128,7 @@ function voicesFor(model, speech) {
   ];
 }
 
-function Speaker({ speech, off, onRetry }) {
+function Speaker({ speech, off, offTitle, onRetry }) {
   const [text, setText] = useState("Hello from Clue to App. The speech gateway is working.");
   const [model, setModel] = useModel(speech.tts, "tts-auto");
   const [picked, setPicked] = useState("narrator-en-f");
@@ -154,7 +154,7 @@ function Speaker({ speech, off, onRetry }) {
   return (
     <section aria-labelledby="h-tts">
       <h2 id="h-tts">Text to speech</h2>
-      {off ? <SpeechOff what="This is off for now." why={off} onRetry={onRetry} /> : (
+      {off ? <SpeechOff what={offTitle} why={off} onRetry={onRetry} /> : (
         <>
           <label htmlFor="text">Text to say</label>
           <textarea id="text" maxLength={1000} value={text} onChange={(e) => setText(e.target.value)} />
@@ -236,13 +236,15 @@ function App() {
 
   const speech = status?.speech || NO_SPEECH;
   const why = problem || (!status && "Checking the gateway…") || (speech.state !== "ready" && (speech.message || status.message)) || "";
-  const noModel = "This gateway instance has no model for it.";
+  // The gateway can allow one direction and not the other; that isn't a fault.
+  const only = (one) => `This app's gateway instance only allows ${one} for now.`;
   return (
     <main>
       <h1>Speech test</h1>
       <p className="soft">Record your voice, turn it into text, and hear text read aloud, through the Daari LLM Gateway.</p>
-      <Recorder models={speech.stt} off={why || (!speech.stt.length && noModel)} onRetry={load} />
-      <Speaker speech={speech} off={why || (!speech.tts.length && noModel)} onRetry={load} />
+      <Recorder models={speech.stt} off={why || (!speech.stt.length && only("text to speech"))} onRetry={load} />
+      <Speaker speech={speech} off={why || (!speech.tts.length && only("speech to text"))}
+        offTitle="Text to speech isn't on yet." onRetry={load} />
       <Connection status={status} problem={problem} />
     </main>
   );

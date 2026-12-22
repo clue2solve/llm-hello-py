@@ -413,6 +413,9 @@ def status() -> dict[str, Any]:
     # but it lists the aliases regardless, so keep an alias only if it leads somewhere.
     live = {m["id"] for m in models if m.get("capability") == "speech" and not m.get("alias")}
     for m in models:
+        # Speaker labels need a model that can tell voices apart, and this page shows plain text.
+        if m["id"] == "stt-diarize":
+            continue
         if m.get("alias") and not live & set(m.get("targets") or []):
             continue
         if m.get("capability") == "speech" and m.get("operation") in ("tts", "stt"):
