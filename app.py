@@ -1,18 +1,22 @@
-"""speech-hello-py: a small test app for speech through the Daari LLM Gateway.
+"""speech-hello-py: a small test app for speech through Daari.
 
 Record your voice and read the transcript, type text and hear it, and see in
 plain words why the gateway refuses when it does. The page is a small React app:
 its source is in web/, and static/ holds the built files this server sends.
 
 Where the gateway address and token come from
-    Only from the service binding. `c2a llm bind <app> <binding>` writes one JSON
-    document into the app's environment as C2A_SYSTEM_ENV:
+    Only from the service bindings. Binding a service writes one JSON document
+    into the app's environment as C2A_SYSTEM_ENV:
 
         {"variables": {}, "secrets": {},
-         "binding": {"<instance>": {"OPENAI_BASE_URL": "https://...",
-                                    "OPENAI_API_KEY": "<token>"}}}
+         "binding": {"<speech gateway>": {"SPEECH_BASE_URL": "https://...",
+                                          "SPEECH_API_KEY": "<token>"},
+                     "<llm gateway>": {"OPENAI_BASE_URL": "https://...",
+                                       "OPENAI_API_KEY": "<token>"}}}
 
-    There is no other setting for either value, and neither the token nor the
+    Speech uses the Speech Gateway, and chat uses the LLM Gateway. While no Speech
+    Gateway is bound, speech still goes through the LLM Gateway, as it did before.
+    There is no other setting for these values, and neither a token nor the
     text, audio or transcripts are ever logged.
 
 The app starts without a binding. The platform only binds an app that is up
@@ -116,12 +120,21 @@ def _bindings() -> dict[str, dict[str, Any]]:
     return {str(k): v for k, v in sorted(bound.items()) if isinstance(v, dict)}
 
 
-def bound_gateway() -> Gateway | None:
+def _bound(prefix: str) -> Gateway | None:
     for name, values in _bindings().items():
-        url, token = values.get("OPENAI_BASE_URL"), values.get("OPENAI_API_KEY")
+        url, token = values.get(f"{prefix}_BASE_URL"), values.get(f"{prefix}_API_KEY")
         if isinstance(url, str) and url.strip() and isinstance(token, str) and token.strip():
             return Gateway(name, url.strip(), token.strip())
     return None
+
+
+def chat_gateway() -> Gateway | None:
+    return _bound("OPENAI")
+
+
+def speech_gateway() -> Gateway | None:
+    """The Speech Gateway, or the LLM Gateway while no Speech Gateway is bound."""
+    return _bound("SPEECH") or _bound("OPENAI")
 
 
 # ---------------------------------------------------------------- the password
@@ -246,8 +259,12 @@ async def password_gate(request: Request, call_next: Any) -> Response:
 # ------------------------------------------------------ refusals in plain words
 
 NOT_BOUND = (
-    "This app isn't bound to an LLM Gateway yet. Run: c2a llm create <name>, then "
-    "c2a llm bind <this app> <the binding name it prints>."
+    "This app isn't bound to a gateway for speech yet. Create a Speech Gateway in Daari, "
+    "then bind it to this app."
+)
+NO_CHAT = (
+    "This app isn't bound to an LLM Gateway, so it can't chat. Speech doesn't need one. For chat, "
+    "create an LLM Gateway in Daari, then bind it to this app."
 )
 PLAIN = {
     "speech_not_enabled": "Speech is off for this gateway instance. A project admin has to turn it on "
@@ -319,10 +336,17 @@ def _on_refused(_request: Any, exc: Refused) -> JSONResponse:
     return JSONResponse(exc.body(), status_code=exc.status if exc.status >= 400 else 502)
 
 
-def _need_gateway() -> Gateway:
-    gateway = bound_gateway()
+def _need_speech() -> Gateway:
+    gateway = speech_gateway()
     if gateway is None:
         raise Refused(503, "not_bound", NOT_BOUND)
+    return gateway
+
+
+def _need_chat() -> Gateway:
+    gateway = chat_gateway()
+    if gateway is None:
+        raise Refused(503, "not_bound", NO_CHAT)
     return gateway
 
 
@@ -361,7 +385,7 @@ _chat_last: tuple[float, dict[str, Any]] | None = None
 def llm_check() -> dict[str, Any]:
     """One short chat call. A good answer is kept for 30 s, so reloads are free."""
     global _chat_last
-    gateway = _need_gateway()
+    gateway = _need_chat()
     with _chat_lock:
         if _chat_last and time.monotonic() - _chat_last[0] < 30:
             return {**_chat_last[1], "cached": True}
@@ -388,7 +412,7 @@ def healthz() -> dict[str, str]:
 
 @app.get("/api/status")
 def status() -> dict[str, Any]:
-    gateway = bound_gateway()
+    gateway, chat = speech_gateway(), chat_gateway()
     if gateway is None:
         return {"bound": False, "message": NOT_BOUND}
     out: dict[str, Any] = {
@@ -408,7 +432,14 @@ def status() -> dict[str, Any]:
         speech["message"] = out["message"]
         return out
     out["connected"] = True
-    out["chat_models"] = [m["id"] for m in models if m.get("capability") == "chat"]
+    chat_models = models
+    if chat is not None and chat.name != gateway.name:
+        try:
+            chat_models = _read(chat, "/models").get("data") or []
+        except Refused:
+            chat_models = []  # speech works without chat; /llm-check names the reason
+    if chat is not None:
+        out["chat_models"] = [m["id"] for m in chat_models if m.get("capability") == "chat"]
     # The gateway lists provider:model entries only when that provider has a key,
     # but it lists the aliases regardless, so keep an alias only if it leads somewhere.
     live = {m["id"] for m in models if m.get("capability") == "speech" and not m.get("alias")}
@@ -450,7 +481,7 @@ class SpeakRequest(BaseModel):
 
 @app.post("/api/speak")
 def speak(body: SpeakRequest) -> Response:
-    gateway = _need_gateway()
+    gateway = _need_speech()
     audio, facts = _speak(gateway, body.text, body.model, body.voice)
     headers = {f"x-c2a-{k}": v for k, v in facts.items()}
     return Response(audio, media_type="audio/wav", headers=headers)
@@ -461,7 +492,7 @@ def transcribe(
     file: UploadFile = File(...),
     model: str = Form(default="stt-auto", max_length=200),
 ) -> dict[str, Any]:
-    gateway = _need_gateway()
+    gateway = _need_speech()
     audio = file.file.read(MAX_AUDIO_BYTES + 1)
     if len(audio) > MAX_AUDIO_BYTES:
         raise Refused(413, "too_large_here", "Use a clip under 10 MB.")
@@ -480,7 +511,7 @@ def _words(text: str) -> list[str]:
 @app.post("/speech-check")
 def speech_check() -> dict[str, Any]:
     """Speak a phrase, transcribe the result, and compare the two."""
-    gateway = _need_gateway()
+    gateway = _need_speech()
     audio, spoke = _speak(gateway, CHECK_PHRASE, "tts-auto", "narrator-en-f")
     heard, listened = _transcribe(gateway, audio, "check.wav", "audio/wav", "stt-auto")
     match = difflib.SequenceMatcher(None, _words(CHECK_PHRASE), _words(heard)).ratio()
